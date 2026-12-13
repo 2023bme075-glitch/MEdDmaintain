@@ -297,7 +297,8 @@ def profile():
                         image = Image.open(upload.stream)
                         if image.format not in ("JPEG", "PNG", "WEBP") or getattr(image, "n_frames", 1) != 1:
                             raise ValueError("Unsupported image")
-                        image.verify()                        upload.stream.seek(0)
+                        image.verify()
+                        upload.stream.seek(0)
                         image = Image.open(upload.stream)
                         image.thumbnail((512, 512))
                         if image.mode not in ("RGB", "RGBA"):
@@ -580,7 +581,8 @@ def health(): return jsonify({"ok":True,"service":"MedMaintain"})
 def migrate_existing_database():
     # Additive migration for existing SQLite/PostgreSQL installations; existing records remain visible.
     inspector=inspect(db.engine)
-    tables=inspector.get_table_names()    if "user" in tables:
+    tables=inspector.get_table_names()
+    if "user" in tables:
         cols={c["name"] for c in inspector.get_columns("user")}
         dialect=db.engine.dialect.name
         additions={"email":"VARCHAR(254)","is_approved":"BOOLEAN NOT NULL DEFAULT TRUE","auth_token":"VARCHAR(64)","display_name":"VARCHAR(80)","profile_image":"VARCHAR(80)","language_preference":"VARCHAR(2) NOT NULL DEFAULT 'default'"}
