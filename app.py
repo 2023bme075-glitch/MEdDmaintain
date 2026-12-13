@@ -6,6 +6,7 @@ from flask import Flask, render_template, request, redirect, url_for, flash, jso
 from flask_sqlalchemy import SQLAlchemy
 from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
 from werkzeug.security import generate_password_hash, check_password_hash
+from itsdangerous import URLSafeTimedSerializer, BadSignature
 from sqlalchemy import inspect, text
 from PIL import Image, UnidentifiedImageError
 
@@ -296,8 +297,7 @@ def profile():
                         image = Image.open(upload.stream)
                         if image.format not in ("JPEG", "PNG", "WEBP") or getattr(image, "n_frames", 1) != 1:
                             raise ValueError("Unsupported image")
-                        image.verify()
-                        upload.stream.seek(0)
+                        image.verify()                        upload.stream.seek(0)
                         image = Image.open(upload.stream)
                         image.thumbnail((512, 512))
                         if image.mode not in ("RGB", "RGBA"):
@@ -483,19 +483,80 @@ def export_csv():
         row=r.as_dict(); writer.writerow({k:row.get(k,"") for k in fields})
     return Response(output.getvalue(),mimetype="text/csv",headers={"Content-Disposition":"attachment; filename=medical_equipment_register.csv"})
 
+NOTEBOOK_TOKEN_MAX_AGE = 3600
+NOTEBOOK_TOKEN_SALT = "medmaintain-notebook-auth-v1"
+NOTEBOOK_ALLOWED_ROLES = {"technician", "supervisor", "admin", "owner"}
+
+def notebook_token_serializer():
+    return URLSafeTimedSerializer(app.config["SECRET_KEY"], salt=NOTEBOOK_TOKEN_SALT)
+
+def notebook_token_user():
+    authorization = request.headers.get("Authorization", "")
+    if not authorization.startswith("Bearer "):
+        return None
+    token = authorization[7:].strip()
+    if not token:
+        return None
+    try:
+        payload = notebook_token_serializer().loads(token, max_age=NOTEBOOK_TOKEN_MAX_AGE)
+        user_id = int(payload.get("uid"))
+        user = db.session.get(User, user_id)
+        if (user is None or not user.is_approved or user.role not in NOTEBOOK_ALLOWED_ROLES
+                or not secrets.compare_digest(str(payload.get("auth", "")), user.auth_token or "")):
+            return None
+        return user
+    except (BadSignature, TypeError, ValueError, AttributeError):
+        return None
+
+def api_request_authentication():
+    # A supplied Bearer token takes precedence; never fall back to the shared key
+    # when a caller has supplied an invalid or expired individual token.
+    authorization = request.headers.get("Authorization", "")
+    if authorization.startswith("Bearer "):
+        user = notebook_token_user()
+        return user is not None, user
+    if api_authorized():
+        return True, None
+    return False, None
+
 def api_authorized():
     required=os.environ.get("NOTEBOOK_API_KEY",""); supplied=request.headers.get("X-API-Key","")
     return bool(required) and secrets.compare_digest(supplied,required)
 
+@app.post("/api/notebook/login")
+def notebook_login():
+    if not os.environ.get("SECRET_KEY") or app.config["SECRET_KEY"] == "change-this-before-deployment":
+        return jsonify({"ok":False,"error":"Secure notebook sign-in is not configured on this website."}),503
+    payload = request.get_json(silent=True) or {}
+    username = (payload.get("username") or "").strip()
+    password = payload.get("password") or ""
+    if not username or not password:
+        return jsonify({"ok":False,"error":"Username and password are required."}),400
+    user = User.query.filter_by(username=username).first()
+    if not user or not user.check_password(password):
+        return jsonify({"ok":False,"error":"Incorrect username or password."}),401
+    if not user.is_approved:
+        return jsonify({"ok":False,"error":"Your MedMaintain account is awaiting supervisor approval."}),403
+    if user.role not in NOTEBOOK_ALLOWED_ROLES:
+        return jsonify({"ok":False,"error":"This account is not permitted to use notebook access."}),403
+    token = notebook_token_serializer().dumps({"uid":user.id,"auth":user.auth_token})
+    return jsonify({"ok":True,"access_token":token,"token_type":"Bearer",
+                    "expires_in":NOTEBOOK_TOKEN_MAX_AGE,
+                    "user":{"username":user.username,"role":user.role}})
+
 @app.route("/api/equipment",methods=["GET","POST"])
 def api_equipment():
-    if not os.environ.get("NOTEBOOK_API_KEY"): return jsonify({"ok":False,"error":"Notebook API access is not configured."}),503
-    if not api_authorized(): return jsonify({"ok":False,"error":"Valid X-API-Key required."}),401
+    authorized, api_user = api_request_authentication()
+    if not authorized:
+        if not os.environ.get("NOTEBOOK_API_KEY") and not request.headers.get("Authorization"):
+            return jsonify({"ok":False,"error":"Notebook API access is not configured."}),503
+        return jsonify({"ok":False,"error":"Valid notebook authentication required. Sign in again if your token expired."}),401
     if request.method=="POST":
         values,error=validate(request.get_json(silent=True))
         if error: return jsonify({"ok":False,"error":error}),400
-        record=Equipment(**values,submitted_by="notebook",source="notebook",review_status="pending")
-        db.session.add(record); db.session.flush(); audit("notebook","record_submitted","equipment",record.id); db.session.commit()
+        actor = api_user.username if api_user else "notebook"
+        record=Equipment(**values,submitted_by=actor,source="notebook",review_status="pending")
+        db.session.add(record); db.session.flush(); audit(actor,"record_submitted","equipment",record.id); db.session.commit()
         return jsonify({"ok":True,"record":record.as_dict(),"message":"Entry queued for supervisor review."}),201
     since_id=request.args.get("since_id",default=0,type=int)
     query=Equipment.query.filter(Equipment.id>since_id,Equipment.review_status=="approved")
@@ -504,8 +565,11 @@ def api_equipment():
 
 @app.get("/api/equipment/<int:record_id>")
 def api_one(record_id):
-    if not os.environ.get("NOTEBOOK_API_KEY"): return jsonify({"ok":False,"error":"Notebook API access is not configured."}),503
-    if not api_authorized(): return jsonify({"ok":False,"error":"Valid X-API-Key required."}),401
+    authorized, api_user = api_request_authentication()
+    if not authorized:
+        if not os.environ.get("NOTEBOOK_API_KEY") and not request.headers.get("Authorization"):
+            return jsonify({"ok":False,"error":"Notebook API access is not configured."}),503
+        return jsonify({"ok":False,"error":"Valid notebook authentication required. Sign in again if your token expired."}),401
     record=db.get_or_404(Equipment,record_id)
     if record.review_status!="approved": return jsonify({"ok":False,"error":"Record is not approved."}),403
     return jsonify({"ok":True,"record":record.as_dict()})
@@ -516,8 +580,7 @@ def health(): return jsonify({"ok":True,"service":"MedMaintain"})
 def migrate_existing_database():
     # Additive migration for existing SQLite/PostgreSQL installations; existing records remain visible.
     inspector=inspect(db.engine)
-    tables=inspector.get_table_names()
-    if "user" in tables:
+    tables=inspector.get_table_names()    if "user" in tables:
         cols={c["name"] for c in inspector.get_columns("user")}
         dialect=db.engine.dialect.name
         additions={"email":"VARCHAR(254)","is_approved":"BOOLEAN NOT NULL DEFAULT TRUE","auth_token":"VARCHAR(64)","display_name":"VARCHAR(80)","profile_image":"VARCHAR(80)","language_preference":"VARCHAR(2) NOT NULL DEFAULT 'default'"}
